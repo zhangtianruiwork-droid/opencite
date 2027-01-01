@@ -6,6 +6,7 @@ import logging
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from opencite.clients.base import BaseClient
+from opencite.exceptions import APIError
 from opencite.models import Author, IDSet, Paper, PDFLocation, Source
 from opencite.utils import reconstruct_abstract
 
@@ -58,7 +59,7 @@ class OpenAlexClient(BaseClient):
         params: dict[str, Any] = {
             "search": query,
             "per-page": min(max_results, 200),
-            "select": _WORK_FIELDS,
+            "select": WORK_FIELDS,
         }
 
         filters = []
@@ -81,42 +82,32 @@ class OpenAlexClient(BaseClient):
 
         resp = await self.get("/works", params=params)
         data = resp.json()
-        return [self._parse_work(w) for w in data.get("results", []) if w.get("title")]
+        return [self.parse_work(w) for w in data.get("results", []) if w.get("title")]
 
-    async def lookup_doi(self, doi: str) -> Paper | None:
-        """Look up a single paper by DOI."""
+    async def lookup_doi(self, doi: str, *, strict: bool = False) -> Paper | None:
+        """Look up a DOI. In strict mode only a 404 returns None."""
+        return await self._lookup_work(f"doi:{doi}", strict=strict)
+
+    async def lookup_pmid(self, pmid: str, *, strict: bool = False) -> Paper | None:
+        """Look up a PubMed ID. In strict mode only a 404 returns None."""
+        return await self._lookup_work(f"pmid:{pmid}", strict=strict)
+
+    async def lookup_pmcid(self, pmcid: str, *, strict: bool = False) -> Paper | None:
+        """Look up a PMC ID. In strict mode only a 404 returns None."""
+        return await self._lookup_work(f"pmcid:{pmcid}", strict=strict)
+
+    async def _lookup_work(self, identifier: str, *, strict: bool) -> Paper | None:
         try:
             resp = await self.get(
-                f"/works/doi:{doi}",
-                params={"select": _WORK_FIELDS},
+                f"/works/{identifier}", params={"select": WORK_FIELDS}
             )
-            return self._parse_work(resp.json())
-        except Exception:
-            logger.debug("OpenAlex DOI lookup failed for %s", doi)
-            return None
-
-    async def lookup_pmid(self, pmid: str) -> Paper | None:
-        """Look up a single paper by PubMed ID."""
-        try:
-            resp = await self.get(
-                f"/works/pmid:{pmid}",
-                params={"select": _WORK_FIELDS},
-            )
-            return self._parse_work(resp.json())
-        except Exception:
-            logger.debug("OpenAlex PMID lookup failed for %s", pmid)
-            return None
-
-    async def lookup_pmcid(self, pmcid: str) -> Paper | None:
-        """Look up a single paper by PMC ID."""
-        try:
-            resp = await self.get(
-                f"/works/pmcid:{pmcid}",
-                params={"select": _WORK_FIELDS},
-            )
-            return self._parse_work(resp.json())
-        except Exception:
-            logger.debug("OpenAlex PMCID lookup failed for %s", pmcid)
+            return self.parse_work(resp.json())
+        except Exception as exc:
+            if isinstance(exc, APIError) and exc.status_code == 404:
+                return None
+            if strict:
+                raise
+            logger.warning("OpenAlex lookup failed for %s: %s", identifier, exc)
             return None
 
     async def citing_papers(
@@ -129,7 +120,7 @@ class OpenAlexClient(BaseClient):
         params: dict[str, Any] = {
             "filter": f"cites:{openalex_id}",
             "per-page": min(max_results, 200),
-            "select": _WORK_FIELDS,
+            "select": WORK_FIELDS,
         }
         if sort == "citations":
             params["sort"] = "cited_by_count:desc"
@@ -138,18 +129,18 @@ class OpenAlexClient(BaseClient):
 
         resp = await self.get("/works", params=params)
         data = resp.json()
-        return [self._parse_work(w) for w in data.get("results", []) if w.get("title")]
+        return [self.parse_work(w) for w in data.get("results", []) if w.get("title")]
 
     async def references(self, openalex_id: str, max_results: int = 50) -> list[Paper]:
         """Find papers referenced by the given work."""
         params: dict[str, Any] = {
             "filter": f"cited_by:{openalex_id}",
             "per-page": min(max_results, 200),
-            "select": _WORK_FIELDS,
+            "select": WORK_FIELDS,
         }
         resp = await self.get("/works", params=params)
         data = resp.json()
-        return [self._parse_work(w) for w in data.get("results", []) if w.get("title")]
+        return [self.parse_work(w) for w in data.get("results", []) if w.get("title")]
 
     async def canonical_search(
         self,
@@ -172,11 +163,11 @@ class OpenAlexClient(BaseClient):
             "filter": ",".join(filters),
             "sort": "cited_by_count:desc",
             "per-page": min(max_results, 200),
-            "select": _WORK_FIELDS,
+            "select": WORK_FIELDS,
         }
         resp = await self.get("/works", params=params)
         data = resp.json()
-        return [self._parse_work(w) for w in data.get("results", []) if w.get("title")]
+        return [self.parse_work(w) for w in data.get("results", []) if w.get("title")]
 
     async def batch_lookup_dois(self, dois: list[str]) -> list[Paper]:
         """Batch lookup up to 50 DOIs using filter pipe."""
@@ -190,18 +181,18 @@ class OpenAlexClient(BaseClient):
                     params={
                         "filter": f"doi:{doi_filter}",
                         "per-page": 50,
-                        "select": _WORK_FIELDS,
+                        "select": WORK_FIELDS,
                     },
                 )
                 data = resp.json()
                 for w in data.get("results", []):
                     if w.get("title"):
-                        papers.append(self._parse_work(w))
+                        papers.append(self.parse_work(w))
             except Exception:
                 logger.warning("OpenAlex batch DOI lookup failed for chunk at %d", i)
         return papers
 
-    def _parse_work(self, work: dict) -> Paper:
+    def parse_work(self, work: dict) -> Paper:
         """Parse an OpenAlex work JSON object into a Paper model."""
         # DOI
         doi_raw = work.get("doi") or ""
@@ -380,7 +371,7 @@ def _add_location(loc: dict, locations: list[PDFLocation], seen_urls: set[str]) 
 
 
 # Fields to request (reduces payload size)
-_WORK_FIELDS = ",".join(
+WORK_FIELDS = ",".join(
     [
         "id",
         "doi",

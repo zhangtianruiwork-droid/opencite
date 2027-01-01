@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
+import respx
 
 from opencite.clients.openalex import (
+    WORK_FIELDS,
     OpenAlexClient,
     _extract_pdf_locations,
 )
 from opencite.config import Config
+from opencite.exceptions import APIError, APIKeyError
 from tests.conftest import skip_without_openalex_key
 
 
@@ -17,7 +21,7 @@ def config() -> Config:
     return Config.from_env()
 
 
-# -- Unit tests for _parse_work (no API needed) --
+# -- Unit tests for parse_work (no API needed) --
 
 SAMPLE_WORK = {
     "id": "https://openalex.org/W2741809807",
@@ -110,10 +114,47 @@ def _make_client():
     return client
 
 
+class TestLookupFailures:
+    @pytest.mark.parametrize(
+        ("kind", "identifier"),
+        [
+            ("doi", "10.1038/s41586-021-03819-2"),
+            ("pmid", "34265844"),
+            ("pmcid", "PMC8371605"),
+        ],
+    )
+    async def test_strict_lookup_distinguishes_misses_from_errors(
+        self, kind, identifier
+    ):
+        url = f"https://api.openalex.org/works/{kind}:{identifier}"
+        async with OpenAlexClient(Config()) as client, respx.mock as router:
+            lookup = getattr(client, f"lookup_{kind}")
+            route = router.get(url, params={"select": WORK_FIELDS}).respond(404)
+            assert await lookup(identifier, strict=True) is None
+            route.respond(403)
+            with pytest.raises(APIKeyError):
+                await lookup(identifier, strict=True)
+            # Existing callers can still fall back to a different source.
+            assert await lookup(identifier) is None
+
+    @pytest.mark.parametrize("failure", [httpx.Response(503), httpx.ReadTimeout])
+    async def test_strict_lookup_propagates_exhausted_retries(self, failure):
+        doi = "10.1038/s41586-021-03819-2"
+        async with (
+            OpenAlexClient(Config(max_retries=1)) as client,
+            respx.mock as router,
+        ):
+            router.get(f"https://api.openalex.org/works/doi:{doi}").mock(
+                side_effect=[failure]
+            )
+            with pytest.raises(APIError, match="Failed after"):
+                await client.lookup_doi(doi, strict=True)
+
+
 class TestParseWork:
     def test_basic_fields(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert (
             paper.title == "Highly accurate protein structure prediction with AlphaFold"
         )
@@ -127,7 +168,7 @@ class TestParseWork:
 
     def test_ids_parsed(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert paper.ids.doi == "10.1038/s41586-021-03819-2"
         assert paper.ids.openalex_id == "W2741809807"
         assert paper.ids.pmid == "34265844"
@@ -135,7 +176,7 @@ class TestParseWork:
 
     def test_authors_parsed(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert len(paper.authors) == 2
         a1 = paper.authors[0]
         assert a1.name == "John Jumper"
@@ -146,13 +187,13 @@ class TestParseWork:
 
     def test_abstract_reconstructed(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert "Proteins" in paper.abstract
         assert "essential" in paper.abstract
 
     def test_source_venue(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert paper.source_venue is not None
         assert paper.source_venue.name == "Nature"
         assert paper.source_venue.issn == "0028-0836"
@@ -161,7 +202,7 @@ class TestParseWork:
 
     def test_pdf_locations(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert len(paper.pdf_locations) >= 2
         urls = [loc.url for loc in paper.pdf_locations]
         assert "https://example.com/best_oa.pdf" in urls
@@ -169,7 +210,7 @@ class TestParseWork:
 
     def test_topics_and_mesh(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert "Protein Structure" in paper.topics
         assert "Machine Learning" in paper.topics
         assert "Protein Folding" in paper.mesh_terms
@@ -177,33 +218,33 @@ class TestParseWork:
 
     def test_grants(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert len(paper.grants) == 1
         assert paper.grants[0]["funder"] == "DeepMind"
         assert paper.grants[0]["award_id"] == "GRANT-001"
 
     def test_url_uses_doi_raw(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert paper.url == "https://doi.org/10.1038/s41586-021-03819-2"
 
     def test_oa_status_parsed_from_open_access(self):
         client = _make_client()
-        paper = client._parse_work(SAMPLE_WORK)
+        paper = client.parse_work(SAMPLE_WORK)
         assert paper.oa_status == "gold"
 
     def test_oa_status_defaults_to_empty_when_missing(self):
         """A work without the oa_status key (older payload) yields ""."""
         client = _make_client()
         work = {**SAMPLE_WORK, "open_access": {"is_oa": True}}
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert paper.oa_status == ""
 
     def test_oa_status_when_open_access_is_null(self):
         """OpenAlex returns null for open_access on some records."""
         client = _make_client()
         work = {**SAMPLE_WORK, "open_access": None}
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert paper.oa_status == ""
         assert paper.is_oa is False
 
@@ -211,7 +252,7 @@ class TestParseWork:
         """Parse a work with minimal fields."""
         client = _make_client()
         work = {"title": "Minimal Paper", "id": "https://openalex.org/W999"}
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert paper.title == "Minimal Paper"
         assert paper.ids.openalex_id == "W999"
         assert paper.year is None
@@ -221,7 +262,7 @@ class TestParseWork:
         """When no DOI, URL falls back to OpenAlex ID."""
         client = _make_client()
         work = {"title": "No DOI Paper", "id": "https://openalex.org/W111"}
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert paper.url == "https://openalex.org/W111"
 
     def test_author_without_name_skipped(self):
@@ -233,7 +274,7 @@ class TestParseWork:
                 {"author": {"display_name": "Bob Smith"}},
             ],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert len(paper.authors) == 1
         assert paper.authors[0].name == "Bob Smith"
 
@@ -242,7 +283,7 @@ class TestParseWork:
         # Build an inverted index that produces a long abstract
         idx = {f"word{i}": [i] for i in range(300)}
         work = {"title": "Long Abstract", "abstract_inverted_index": idx}
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert len(paper.abstract) <= 1000
 
     def test_funder_without_award_ids(self):
@@ -251,7 +292,7 @@ class TestParseWork:
             "title": "Test",
             "funders": [{"display_name": "NIH"}],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert len(paper.grants) == 1
         assert paper.grants[0]["funder"] == "NIH"
         assert "award_id" not in paper.grants[0]
@@ -262,7 +303,7 @@ class TestParseWork:
             "title": "Test",
             "funders": [{"display_name": ""}],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert len(paper.grants) == 0
 
     def test_topics_limited_to_5(self):
@@ -271,7 +312,7 @@ class TestParseWork:
             "title": "Test",
             "topics": [{"display_name": f"Topic {i}"} for i in range(10)],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert len(paper.topics) == 5
 
     def test_empty_topic_skipped(self):
@@ -280,7 +321,7 @@ class TestParseWork:
             "title": "Test",
             "topics": [{"display_name": ""}, {"display_name": "Valid"}],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert paper.topics == ["Valid"]
 
     def test_empty_mesh_name_skipped(self):
@@ -289,7 +330,7 @@ class TestParseWork:
             "title": "Test",
             "mesh": [{"descriptor_name": ""}, {"descriptor_name": "Brain"}],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert paper.mesh_terms == ["Brain"]
 
     def test_single_name_author(self):
@@ -301,7 +342,7 @@ class TestParseWork:
                 {"author": {"display_name": "Madonna"}},
             ],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert paper.authors[0].family_name == "Madonna"
         assert paper.authors[0].given_name == ""
 
@@ -314,7 +355,7 @@ class TestParseWork:
                 {"author": {"display_name": f"Author {i}"}} for i in range(60)
             ],
         }
-        paper = client._parse_work(work)
+        paper = client.parse_work(work)
         assert len(paper.authors) == 50
 
 

@@ -43,6 +43,25 @@ opencite lookup 10.1038/nature12345 --append-bib refs.bib
 This fetches the entry and appends it to an existing `.bib` file, so you can
 build a reference library one paper at a time.
 
+### Distinguish an OpenAlex outage from a missing work
+
+When caching lookup results, use `strict=True` on `OpenAlexClient.lookup_doi`,
+`lookup_pmid`, or `lookup_pmcid`. Only HTTP 404 returns `None` in this mode.
+Other request failures raise `opencite.exceptions.APIError` after any retries,
+and parsing errors propagate. The default is still a best-effort lookup so
+multi-source callers can try another service.
+
+```python
+from opencite import Config
+from opencite.clients.openalex import OpenAlexClient
+
+async with OpenAlexClient(Config.from_env()) as client:
+    paper = await client.lookup_doi("10.1038/s41586-021-03819-2", strict=True)
+```
+
+For custom requests, use `WORK_FIELDS` from `opencite.clients.openalex` as
+the `select` parameter and pass each work dictionary to `client.parse_work()`.
+
 ## Citation graphs
 
 The `cite` command traverses citations around a paper.
